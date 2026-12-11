@@ -1,0 +1,92 @@
+name: android-preview-local
+
+services:
+  android-preview:
+    extends:
+      file: compose.yaml
+      service: android-preview
+    ports: !override
+      - "127.0.0.1:${PREVIEW_PORT:-6080}:6080"
+      - "127.0.0.1:${ADB_PORT:-5038}:5037"
+
+  init:
+    image: python:3.12-slim
+    network_mode: none
+    restart: "no"
+    volumes:
+      - tokens:/tokens
+      - projects:/projects
+      - ./docker/local-init.py:/init.py:ro
+    command: ["python3", "/init.py"]
+
+  openhands:
+    build:
+      context: .
+      dockerfile: docker/openhands/Dockerfile
+    restart: unless-stopped
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      AGENT_CANVAS_ALLOW_LAN_SESSION_KEY: "true"
+      ADB_SERVER_SOCKET: tcp:android-preview:5037
+      PREVIEW_PORT: "${PREVIEW_PORT:-6080}"
+      TOOLS_PORT: "${TOOLS_PORT:-6081}"
+    ports:
+      - "127.0.0.1:${CANVAS_PORT:-8000}:8000"
+    volumes:
+      - state:/home/openhands/.openhands
+      - projects:/projects
+    networks: [preview]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; r=urllib.request.urlopen('http://127.0.0.1:8000/canvas/',timeout=4); assert r.status==200"]
+      interval: 10s
+      timeout: 5s
+      start_period: 120s
+      retries: 12
+
+  build-tools:
+    build: ./build-tools
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=16m"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+      openhands:
+        condition: service_healthy
+      android-preview:
+        condition: service_healthy
+    environment:
+      CANVAS_ORIGINS: "http://localhost:${CANVAS_PORT:-8000},http://127.0.0.1:${CANVAS_PORT:-8000}"
+      TOKEN_FILE: /run/tokens/build-tools-token
+      PREVIEW_DEVICE_CONTROLS: "1"
+    ports:
+      - "127.0.0.1:${TOOLS_PORT:-6081}:8080"
+    volumes:
+      - tokens:/run/tokens:ro
+      - projects:/projects:ro
+      - type: volume
+        source: state
+        target: /monitor
+        read_only: true
+        volume:
+          subpath: build-monitor
+    networks: [preview]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; from pathlib import Path; token=Path('/run/tokens/build-tools-token').read_text().strip(); r=urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/api/dashboard',headers={'Authorization':'Bearer '+token}),timeout=4); assert r.status==200"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  android-data:
+  projects:
+  state:
+  tokens:
+networks:
+  preview:
+    name: "${PREVIEW_NETWORK:-android-preview-local-net}"

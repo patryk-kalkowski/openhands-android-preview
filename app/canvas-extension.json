@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "name": "android-preview",
+  "display_name": "Android Live Preview",
+  "version": "0.4.0-rc.9",
+  "description": "Interactive Android emulator preview for OpenHands Agent Canvas",
+  "icon": "icon.svg",
+  "entrypoint": "extension.js",
+  "contributes": {
+    "pages": [
+      {
+        "id": "preview",
+        "title": "Android Preview",
+        "path": "/preview",
+        "nav_label": "Android Preview"
+      }
+    ]
+  }
+}

@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""PATH shim or explicit universal build monitor. Never modifies project files."""
+import argparse, json, os, re, shutil, signal, subprocess, sys, time, uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+
+MAX_LOG_BYTES = 10 * 1024 * 1024
+MAX_HISTORY = 100
+MAX_HISTORY_AGE = 7 * 24 * 60 * 60
+TRUNCATED = b'\n[android-preview: log size limit reached; remaining output omitted]\n'
+
+
+@contextmanager
+def history_lock(path):
+    """Protect active runs from retention; OS releases the lock after a crash."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, 'O_NOFOLLOW', 0), 0o600)
+    acquired = False
+    try:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except (BlockingIOError, PermissionError):
+            pass
+        yield acquired
+    finally:
+        os.close(fd)
+
+
+class BoundedLog:
+    def __init__(self, stream):
+        self.stream = stream
+        self.size = 0
+        self.truncated = False
+
+    def write(self, block):
+        if self.truncated:
+            return
+        remaining = MAX_LOG_BYTES - self.size
+        self.stream.write(block[:remaining])
+        self.size += min(len(block), remaining)
+        if len(block) > remaining:
+            self.stream.seek(MAX_LOG_BYTES - len(TRUNCATED))
+            self.stream.write(TRUNCATED)
+            self.truncated = True
+        self.stream.flush()
+
+
+def prune_history(base):
+    """Keep bounded history across projects, including abandoned run files."""
+    recdir, logdir = base/'records', base/'logs'
+    entries = {}
+    for directory, suffixes in ((recdir, {'.json', '.tmp', '.lock'}), (logdir, {'.log'})):
+        for path in directory.iterdir():
+            if path.suffix not in suffixes or not re.fullmatch(r'[a-f0-9]{32}', path.stem):
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            # Creating a lock for legacy history must not reset its retention age.
+            stamp = (path.suffix != '.lock', path.stat().st_mtime)
+            entries[path.stem] = max(entries.get(path.stem, (False, 0)), stamp)
+    kept = 0
+    cutoff = time.time() - MAX_HISTORY_AGE
+    for rid, (_, modified) in sorted(entries.items(), key=lambda item: item[1][1], reverse=True):
+        lock = recdir/(rid+'.lock')
+        if lock.is_symlink():
+            continue
+        remove = False
+        with history_lock(lock) as acquired:
+            if not acquired:
+                continue
+            remove = modified < cutoff or kept >= MAX_HISTORY
+            if remove:
+                for path in (logdir/(rid+'.log'), recdir/(rid+'.json'), recdir/(rid+'.tmp')):
+                    path.unlink(missing_ok=True)
+            else:
+                kept += 1
+                # Apply the same cap to logs left by earlier monitor versions.
+                log = logdir/(rid+'.log')
+                if log.is_file() and not log.is_symlink() and log.stat().st_size > MAX_LOG_BYTES:
+                    previous = log.stat()
+                    with log.open('r+b') as stream:
+                        stream.seek(MAX_LOG_BYTES - len(TRUNCATED))
+                        stream.write(TRUNCATED)
+                        stream.truncate(MAX_LOG_BYTES)
+                    os.utime(log, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        if remove:
+            lock.unlink(missing_ok=True)
+
+
+def maintain_history(base):
+    try:
+        prune_history(base)
+    except OSError as exc:
+        print('Build monitor history cleanup failed: '+str(exc), file=sys.stderr)
+
+
+def classify(command):
+    tool=Path(command[0]).name; args=command[1:]; words=[a.split(':')[-1].lower() for a in args if not a.startswith('-')]; joined=' '.join(args).lower()
+    if tool=='flutter': return (args[0], 'Flutter') if args and args[0] in ('build','analyze','test') else (None,'Flutter')
+    if tool in ('gradle','gradlew'):
+        op='build' if any(w.startswith(('assemble','bundle','install')) or w=='build' for w in words) else 'test' if any(w.startswith(('test','connected')) for w in words) else 'analyze' if any(w.startswith('lint') or w=='check' for w in words) else None
+        return op,'Gradle'
+    if tool in ('npm','npx','yarn','pnpm','react-native','expo','eas'):
+        if 'run:android' in words or 'run-android' in words or 'run:android' in args or 'run-android' in args or (tool in ('npm','yarn','pnpm') and (args[:2] in (['run','android'],['run','build:android'],['run','android:build']) or (tool!='npm' and args[:1] in (['android'],['build:android'],['android:build'])))) or (('eas' in joined or tool=='eas') and 'build' in words and '--local' in args):
+            return 'build','JavaScript / Android'
+        if tool in ('npm','yarn','pnpm') and words:
+            task=args[1] if len(args)>1 and args[0]=='run' else args[0]
+            if task in ('test','lint'): return ('test' if task=='test' else 'analyze'),'JavaScript'
+    if tool=='dotnet' and args and args[0] in ('build','publish','test'):
+        return ('test' if args[0]=='test' else 'build'),'.NET'
+    return None,tool
+
+
+def main():
+    invoked=Path(sys.argv[0]).name
+    explicit=invoked in ('android-preview-build','monitor')
+    if explicit:
+        parser=argparse.ArgumentParser(description=__doc__)
+        parser.add_argument('--operation',choices=('build','test','analyze'))
+        parser.add_argument('command',nargs=argparse.REMAINDER)
+        ns=parser.parse_args(); command=ns.command
+        if command and command[0]=='--': command=command[1:]
+        if not command: parser.error('provide a command after --')
+        override=ns.operation
+    else:
+        # Resolve the original executable outside our shim directory. Do not mask an SDK.
+        mydir=Path(sys.argv[0]).absolute().parent.resolve()
+        search=os.pathsep.join(p for p in os.environ.get('PATH','').split(os.pathsep) if Path(p or '.').resolve()!=mydir)
+        real=os.environ.get('REAL_FLUTTER') if invoked=='flutter' else None
+        real=real or shutil.which(invoked,path=search)
+        if not real or Path(real).resolve()==Path(__file__).resolve(): sys.exit('Original executable not found: '+invoked)
+        command=[real,*sys.argv[1:]]; override=None
+    op,system=classify(command)
+    op=override or op or ('build' if explicit else None)
+    root=Path(os.environ.get('PREVIEW_PROJECTS_DIR','/projects')).resolve()
+    cwd=Path.cwd().resolve()
+    project=next((p for p in (cwd,*cwd.parents) if p.parent==root),None)
+    if not project or not op or os.environ.get('ANDROID_PREVIEW_MONITOR_ACTIVE'):
+        os.execvpe(command[0],command,os.environ)
+    base=Path(os.environ.get('PREVIEW_MONITOR_DIR',str(Path.home()/'.openhands/build-monitor')))
+    recdir=base/'records'; logdir=base/'logs'; recdir.mkdir(parents=True,exist_ok=True); logdir.mkdir(parents=True,exist_ok=True)
+    rid=uuid.uuid4().hex; log=logdir/(rid+'.log'); dest=recdir/(rid+'.json')
+    now=lambda:datetime.now(timezone.utc).isoformat(); start=time.monotonic()
+    mode=next((m for m in ('debug','release','profile') if m in ' '.join(command[1:]).lower()),'')
+    if not mode and system=='Flutter' and op=='build': mode='release'
+    record=dict(id=rid,project=project.name,project_path=str(project),operation=op,build_system=system,build_type=mode,started_at=now(),finished_at=None,duration_seconds=None,status='running',exit_code=None,log_path=str(log))
+    def write():
+        tmp=dest.with_suffix('.tmp'); tmp.write_text(json.dumps(record)); os.replace(tmp,dest)
+    # Acquire before publishing the running record so another build cannot prune it.
+    with history_lock(recdir/(rid+'.lock')) as acquired:
+        if not acquired:
+            raise RuntimeError('Build monitor run ID already in use')
+        write(); maintain_history(base); code=1; proc=None
+        try:
+            with log.open('wb') as f:
+                bounded = BoundedLog(f)
+                env=dict(os.environ,ANDROID_PREVIEW_MONITOR_ACTIVE='1')
+                proc=subprocess.Popen(command,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,env=env)
+                def terminate(signum,frame):
+                    if proc.poll() is None: proc.send_signal(signum)
+                signal.signal(signal.SIGTERM,terminate)
+                try:
+                    while block:=proc.stdout.read1(65536):
+                        bounded.write(block); sys.stdout.buffer.write(block); sys.stdout.buffer.flush()
+                    code=proc.wait()
+                except KeyboardInterrupt:
+                    if proc.poll() is None: proc.terminate()
+                    proc.wait(); code=130
+        except OSError as exc:
+            print(str(exc),file=sys.stderr); code=127
+        finally:
+            record.update(finished_at=now(),duration_seconds=round(time.monotonic()-start,3),status='success' if code==0 else 'failed',exit_code=code)
+            write()
+    maintain_history(base)
+    return code if code>=0 else 128-code
+
+if __name__=='__main__': sys.exit(main())

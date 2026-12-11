@@ -1,0 +1,31 @@
+.env
+*.apk
+*.aab
+*.img
+*.qcow2
+*.log
+*.zip
+*.pyc
+__pycache__/
+node_modules/
+verification/
+.playwright-mcp/
+
+# Local Compose settings
+compose.override.yaml
+
+.build-tools/
+compose.android-preview.yaml
+*.backup-*
+
+# Local credentials, state, and backups (never commit)
+.env.*
+!.env.example
+*.pem
+*.key
+*.keystore
+*.jks
+*.tar.gz
+*.backup
+*-backup*/
+.DS_Store

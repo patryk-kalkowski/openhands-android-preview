@@ -1,0 +1,6 @@
+# Opt-in compatibility for Snap-packaged Docker on Ubuntu.
+# Keep compose.yaml's hardening for standard Docker Engine installations.
+services:
+  android-preview:
+    init: false
+    security_opt: !reset []

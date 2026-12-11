@@ -1,0 +1,32 @@
+services:
+  android-preview:
+    build: .
+    image: android-preview:0.4.0-rc.9
+    platform: linux/amd64
+    restart: unless-stopped
+    init: true
+    devices:
+      - /dev/kvm:/dev/kvm
+    shm_size: 2gb
+    stop_grace_period: 35s
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${PREVIEW_BIND:-127.0.0.1}:${PREVIEW_PORT:-6080}:6080"
+      - "${ADB_BIND:-127.0.0.1}:${ADB_PORT:-5038}:5037"
+    environment:
+      PREVIEW_WIDTH: "${PREVIEW_WIDTH:-1600}"
+      PREVIEW_HEIGHT: "${PREVIEW_HEIGHT:-1060}"
+      EMULATOR_MEMORY: "${EMULATOR_MEMORY:-4096}"
+      EMULATOR_CORES: "${EMULATOR_CORES:-4}"
+      EMULATOR_DATA_PARTITION: "${EMULATOR_DATA_PARTITION:-4096m}"
+      EMULATOR_DEVICE: "${EMULATOR_DEVICE:-pixel_6}"
+    volumes:
+      - android-data:/data
+    networks:
+      - preview
+volumes:
+  android-data:
+networks:
+  preview:
+    name: "${PREVIEW_NETWORK:-android-preview-net}"
